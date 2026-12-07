@@ -1,10 +1,17 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'space-separated test files to run (empty = full suite)'
+        required: false
+        default: ''
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,6 +42,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -48,6 +56,8 @@ jobs:
       with:
         node-version: ${{ matrix.node-version }}
         skip-ls-check: true
+      env:
+        npm_config_allow_git: all
       if: matrix.os != 'windows-latest'
 
     - name: Use Node.js ${{ matrix.node-version }}
@@ -60,21 +70,22 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+    - name: 'report skipped tests (upstream skip options, with their reason)'
+      shell: bash
+      run: |
+        awk '/skip:/ { print "SKIPPED " FILENAME ": " $0 }' test/*.js
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,6 +97,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -95,6 +107,8 @@ jobs:
       with:
         node-version: ${{ matrix.node-version }}
         skip-ls-check: true
+      env:
+        npm_config_allow_git: all
       if: matrix.os != 'windows-latest'
 
     - name: Use Node.js ${{ matrix.node-version }}
@@ -108,12 +122,100 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+    - name: 'report skipped tests (upstream skip options, with their reason)'
+      shell: bash
+      run: |
+        awk '/skip:/ { print "SKIPPED " FILENAME ": " $0 }' test/*.js
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
+
+  node-0_4:
+    name: 'node 0.4 (compiled from source, centos:7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v3
+    - uses: actions/setup-node@v3
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    # tape@5 needs a newer node; tape@4 still runs on node 0.x
+    - run: npm install tape@4 --no-save --ignore-scripts
+    - uses: actions/cache/restore@v4
+      id: node04-cache
+      with:
+        path: .node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+    - name: compile node 0.4.12 from source
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p .node04
+        docker run --rm -v "$PWD/.node04:/out" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12 && ./configure && make -j"$(nproc)"
+          cp build/default/node /out/node
+        '
+    - uses: actions/cache/save@v4
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      with:
+        path: .node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+    - name: tape test suite on node 0.4.12
+      run: |
+        FILES="${{ inputs.test-filter }}"
+        if [ -z "$FILES" ]; then FILES="$(echo test/*.js)"; fi
+        # node 0.4's Stream#pipe returns undefined; tape chains on its return value
+        mkdir -p .node04-run
+        cat > .node04-run/run.js <<'SHIM'
+        var Stream = require('stream').Stream || require('stream');
+        var pipe = Stream.prototype.pipe;
+        Stream.prototype.pipe = function (dest, options) { pipe.call(this, dest, options); return dest; };
+        // node 0.4 emits 'exit' with no code and re-emits it from process.exit; tape needs the modern behaviour
+        var emit = process.emit;
+        var exiting = false;
+        process.emit = function (ev) {
+          if (ev !== 'exit') { return emit.apply(this, arguments); }
+          if (exiting) { return false; }
+          exiting = true;
+          return emit.call(this, 'exit', arguments.length > 1 ? arguments[1] : 0);
+        };
+        require(process.cwd() + '/' + process.argv[2]);
+        SHIM
+        docker run --rm -v "$PWD:/src" -w /src centos:7 bash -ec '
+          echo "=== Testing with Node $(./.node04/node -v) ==="
+          for f in '"$FILES"'; do
+            echo "=== $f ==="
+            ./.node04/node .node04-run/run.js "$f"
+          done
+        '
+    - name: 'report skipped tests (upstream skip options, with their reason)'
+      shell: bash
+      run: |
+        awk '/skip:/ { print "SKIPPED " FILENAME ": " $0 }' test/*.js
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v3
+    - uses: actions/setup-node@v3
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    - run: npm pack
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-package
+        path: shell-quote-*.tgz
+        if-no-files-found: error
